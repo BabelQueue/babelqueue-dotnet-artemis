@@ -1,3 +1,4 @@
+using System.Linq;
 using Amqp;
 using Amqp.Framing;
 using BabelQueue.Artemis;
@@ -99,6 +100,106 @@ public sealed class ArtemisIntegrationTests
             Assert.Equal("failed", envelope.DeadLetter!.Reason);
             Assert.Equal(queue, envelope.DeadLetter.OriginalQueue);
             Assert.Equal("trace-it-1", envelope.TraceId);
+        }
+        finally
+        {
+            await connection.CloseAsync();
+        }
+    }
+
+    private sealed class DropCapture : System.Diagnostics.TraceListener
+    {
+        private readonly string _filter;
+        private readonly List<string> _messages = new();
+
+        public DropCapture(string filter)
+        {
+            _filter = filter;
+            System.Diagnostics.Trace.Listeners.Add(this);
+        }
+
+        public IReadOnlyList<string> Messages
+        {
+            get { lock (_messages) { return _messages.ToList(); } }
+        }
+
+        public override void Write(string? message) => WriteLine(message);
+
+        public override void WriteLine(string? message)
+        {
+            if (message is not null && message.Contains(_filter, StringComparison.Ordinal) && message.Contains("terminal drop", StringComparison.Ordinal))
+            {
+                lock (_messages) { _messages.Add(message); }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                System.Diagnostics.Trace.Listeners.Remove(this);
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// ADR-0044 on a live broker with no DLQ sender: a handler that keeps failing is redelivered until <c>MaxTries</c>,
+    /// then accepted and dropped with exactly one warning (<c>reason=exhausted</c>); it is not delivered again.
+    /// </summary>
+    [ArtemisIntegrationFact]
+    public async Task ExhaustedHandlerWithNoDlqSenderIsAcceptedAndLoggedOnce()
+    {
+        var queue = "bq-it-nodlq-" + Guid.NewGuid().ToString("N")[..8];
+        var deliveryCounts = new List<uint>();
+        using var capture = new DropCapture("trace-it-nodlq");
+
+        var connection = await Connection.Factory.CreateAsync(new Address(Url));
+        try
+        {
+            var session = new Session(connection);
+            var work = new ReceiverLink(session, "bq-it-work", queue);
+            var workSender = new SenderLink(session, "bq-it-work-tx", queue);
+
+            var handlers = new Dictionary<string, BabelHandler>
+            {
+                [Urn] = (_, message, _) =>
+                {
+                    deliveryCounts.Add(message.Header?.DeliveryCount ?? 0);
+                    throw new InvalidOperationException("boom");
+                },
+            };
+            var consumer = new ArtemisConsumer(new AmqpReceiverLink(work), handlers, new ArtemisConsumerOptions
+            {
+                Queue = queue,
+                MaxTries = 3,
+                ReceiveTimeout = TimeSpan.FromSeconds(1),
+            });
+
+            await new ArtemisPublisher(new AmqpSenderLink(workSender, queue))
+                .PublishAsync(Urn, new Dictionary<string, object?> { ["order_id"] = 7 }, "trace-it-nodlq");
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (deliveryCounts.Count < 3 && DateTime.UtcNow < stop)
+            {
+                await consumer.PollAsync();
+            }
+
+            Assert.Equal(3, deliveryCounts.Count);
+
+            // The third failure was accepted (dropped): nothing is delivered again.
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.Equal(0, await consumer.PollAsync());
+            }
+
+            Assert.Equal(3, deliveryCounts.Count);
+            var record = Assert.Single(capture.Messages);
+            Assert.Contains("reason=exhausted", record, StringComparison.Ordinal);
+            Assert.Contains("trace_id=trace-it-nodlq", record, StringComparison.Ordinal);
+            Assert.Contains($"queue={queue}", record, StringComparison.Ordinal);
+            Assert.EndsWith("attempts=3", record, StringComparison.Ordinal);
         }
         finally
         {

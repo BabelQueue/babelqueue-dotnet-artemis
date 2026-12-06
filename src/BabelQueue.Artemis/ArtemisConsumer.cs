@@ -35,6 +35,16 @@ namespace BabelQueue.Artemis;
 /// (<c>reason: "poison"</c>, original bytes preserved) and accepted only after the write succeeded (a failed write releases it
 /// exactly like the version gate); without a sender it is accepted and dropped (logged).
 /// </para>
+/// <para>
+/// <b>Terminal drops (ADR-0044).</b> Without a <see cref="ArtemisConsumerOptions.DeadLetterSender"/> a message the consumer
+/// accepts without handling and keeps nowhere — an exhausted handler failure (<c>reason=exhausted</c>), the
+/// <c>dead_letter</c> unknown-URN strategy, a poison body or a version-gated message (<c>reason=dead_letter_disabled</c>;
+/// the <c>dead_letter</c> strategy never writes while the DLQ is off) — is accepted and dropped with exactly one
+/// <see cref="System.Diagnostics.Trace.TraceWarning(string)"/> record (<c>reason</c>, <c>meta_id</c>, <c>trace_id</c>,
+/// <c>queue</c>, <c>attempts</c>). <c>delete</c> and a retry below the cap do not warn. An unknown URN under
+/// <c>fail</c>/<c>release</c> is left to the broker (redelivery, <c>max-delivery-attempts</c> and the DLA own it), so it is not a
+/// terminal drop.
+/// </para>
 /// </summary>
 public sealed class ArtemisConsumer
 {
@@ -220,7 +230,16 @@ public sealed class ArtemisConsumer
                 await _receiver.AcceptAsync(message, cancellationToken).ConfigureAwait(false);
                 return;
             case UnknownUrnStrategy.DeadLetter:
-                await DeadLetterAsync(message, envelope, "unknown_urn", null, cancellationToken).ConfigureAwait(false);
+                if (_options.DeadLetterSender is null)
+                {
+                    // The dead_letter strategy with no DLQ never writes: a logged terminal drop (ADR-0044).
+                    WarnTerminalDrop(TerminalDropReason.DeadLetterDisabled, message, envelope.Meta?.Id, envelope.TraceId, envelope.Attempts);
+                }
+                else
+                {
+                    await DeadLetterAsync(message, envelope, "unknown_urn", null, cancellationToken).ConfigureAwait(false);
+                }
+
                 await _receiver.AcceptAsync(message, cancellationToken).ConfigureAwait(false);
                 return;
             case UnknownUrnStrategy.Release:
@@ -250,7 +269,9 @@ public sealed class ArtemisConsumer
         }
         else
         {
-            await _receiver.AcceptAsync(message, cancellationToken).ConfigureAwait(false); // terminal, no DLQ → drop
+            // Terminal, no DLQ → drop, never silently (ADR-0044).
+            WarnTerminalDrop(TerminalDropReason.Exhausted, message, envelope.Meta?.Id, envelope.TraceId, envelope.Attempts + 1);
+            await _receiver.AcceptAsync(message, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -262,7 +283,12 @@ public sealed class ArtemisConsumer
             return;
         }
         var annotated = DeadLetters.Annotate(
-            envelope, reason, OriginalQueue(envelope), envelope.Attempts, error?.Message, error?.GetType().FullName);
+            envelope,
+            reason,
+            OriginalQueue(envelope),
+            envelope.Attempts,
+            ReplaceLoneSurrogates(error?.Message),
+            ReplaceLoneSurrogates(error?.GetType().FullName));
         await sender.SendAsync(AmqpProperties.ToMessage(annotated), cancellationToken).ConfigureAwait(false);
         NotifyDeadLetter(
             string.IsNullOrWhiteSpace(envelope.Meta?.Queue) ? QueueName(message) : envelope.Meta!.Queue!,
@@ -305,8 +331,14 @@ public sealed class ArtemisConsumer
 
         if (sender is null)
         {
-            System.Diagnostics.Trace.TraceWarning(
-                $"BabelQueue.Artemis: dropped a {kind} message on its first delivery: dead-lettering is off (no DeadLetterSender).");
+            // Dead-lettering off: the poison or version-gated message is accepted and dropped, logged (ADR-0044).
+            var (metaId, traceId) = BodyIdentifiers(AmqpProperties.BodyBytes(message));
+            WarnTerminalDrop(
+                TerminalDropReason.DeadLetterDisabled,
+                message,
+                metaId,
+                traceId,
+                envelope?.Attempts ?? AmqpProperties.DeliveryCount(message));
             await _receiver.AcceptAsync(message, cancellationToken).ConfigureAwait(false);
             SafeReport(rejected, message, envelope);
             return;
@@ -345,6 +377,108 @@ public sealed class ArtemisConsumer
         NotifyDeadLetter(QueueName(message), sender, reason);
         await _receiver.AcceptAsync(message, cancellationToken).ConfigureAwait(false);
         SafeReport(rejected, message, envelope);
+    }
+
+    /// <summary>
+    /// The text with every unpaired UTF-16 surrogate replaced by U+FFFD. The error message and exception name of a
+    /// dead-letter record come from host strings (a handler exception message can carry one); the DLQ record must never
+    /// depend on how the encoder treats them, or an encode failure would leave the record undeliverable (ADR-0045 spirit:
+    /// the wire never carries an unpaired surrogate).
+    /// </summary>
+    internal static string? ReplaceLoneSurrogates(string? value)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        StringBuilder? scrubbed = null;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (char.IsHighSurrogate(c) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+            {
+                scrubbed?.Append(c).Append(value[i + 1]);
+                i++;
+            }
+            else if (char.IsSurrogate(c))
+            {
+                scrubbed ??= new StringBuilder(value, 0, i, value.Length);
+                scrubbed.Append('\uFFFD');
+            }
+            else
+            {
+                scrubbed?.Append(c);
+            }
+        }
+
+        return scrubbed?.ToString() ?? value;
+    }
+
+    /// <summary>The <c>reason</c> values of the ADR-0044 terminal-drop warning.</summary>
+    private static class TerminalDropReason
+    {
+        public const string Exhausted = "exhausted";
+        public const string DeadLetterDisabled = "dead_letter_disabled";
+    }
+
+    /// <summary>
+    /// The terminal-drop warning (ADR-0044 decision 2): exactly one <see cref="System.Diagnostics.Trace.TraceWarning(string)"/> record of
+    /// <c>key=value</c> pairs. <c>meta_id</c> / <c>trace_id</c> are empty when the body is not an envelope. A failing trace
+    /// listener never reaches the settle path.
+    /// </summary>
+    private void WarnTerminalDrop(string reason, Message message, string? metaId, string? traceId, int attempts)
+    {
+        var text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"BabelQueue.Artemis: terminal drop, no dead-letter sender is configured: reason={reason} meta_id={metaId} "
+            + $"trace_id={traceId} queue={QueueName(message)} attempts={attempts}");
+        try
+        {
+            System.Diagnostics.Trace.TraceWarning(text);
+        }
+#pragma warning disable CA1031 // A failing warning sink must never reach the settle path.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+    }
+
+    /// <summary>
+    /// <c>meta.id</c> and <c>trace_id</c> of a body that is a JSON object carrying them as strings, else empty strings
+    /// (a poison or version-gated body is not necessarily an envelope).
+    /// </summary>
+    private static (string MetaId, string TraceId) BodyIdentifiers(byte[]? value)
+    {
+        if (value is null || value.Length == 0)
+        {
+            return (string.Empty, string.Empty);
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(value);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return (string.Empty, string.Empty);
+            }
+
+            var metaId = root.TryGetProperty("meta", out var meta) && meta.ValueKind == JsonValueKind.Object
+                && meta.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+                    ? id.GetString()
+                    : null;
+            var traceId = root.TryGetProperty("trace_id", out var trace) && trace.ValueKind == JsonValueKind.String
+                ? trace.GetString()
+                : null;
+            return (metaId ?? string.Empty, traceId ?? string.Empty);
+        }
+#pragma warning disable CA1031 // Best-effort: a body that cannot be read for ids is logged with empty ones.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return (string.Empty, string.Empty);
+        }
     }
 
     private static readonly UTF8Encoding StrictUtf8Encoding = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -405,6 +539,8 @@ public sealed class ArtemisConsumer
         {
             writer.WriteStartObject();
             writer.WriteString("reason", "poison");
+            error = ReplaceLoneSurrogates(error);
+            exception = ReplaceLoneSurrogates(exception);
             if (error is null) { writer.WriteNull("error"); } else { writer.WriteString("error", error); }
             if (exception is null) { writer.WriteNull("exception"); } else { writer.WriteString("exception", exception); }
             writer.WriteNumber("failed_at", failedAt);

@@ -9,6 +9,15 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-05
+
+### Changed
+
+- **A terminal drop with no `DeadLetterSender` is no longer silent (ADR-0044).** Without a sender the consumer accepted and dropped an exhausted handler failure and the `dead_letter` unknown-URN strategy without a trace, and logged a free-text warning for a poison or version-gated message. Each now writes exactly one `System.Diagnostics.Trace` warning in the ADR-0044 field set: `BabelQueue.Artemis: terminal drop, no dead-letter sender is configured: reason=exhausted meta_id=... trace_id=... queue=orders attempts=3`, with `reason` `exhausted` (a failure that reached `MaxTries`) or `dead_letter_disabled` (the `dead_letter` strategy, a poison body or a version-gated message, which never write while the DLQ is off). `meta_id` / `trace_id` are read from the body when it is a JSON object and are empty otherwise. Not written for `UnknownUrn = delete` (an explicit choice), a retry below `MaxTries`, a `fail` / `release` unknown URN (the broker's redelivery, `max-delivery-attempts` and its dead-letter address own it, so it is not a terminal drop), or when a sender is set. A failing trace listener never reaches the settle path.
+- **The error text of a dead-letter record is scrubbed of unpaired UTF-16 surrogates.** A handler exception message (and an exception name) that carries a lone surrogate is written with U+FFFD in its place (`ArtemisConsumer.ReplaceLoneSurrogates`), for the envelope DLQ record and for the poison record, so the DLQ write never depends on how the encoder treats a host string. `BabelQueue.Core` 1.14's `EnvelopeCodec.Encode` and `Utf8JsonWriter` already substitute U+FFFD and do not throw; this keeps the record valid UTF-8 if a later core is stricter (the Java encoder rejects such a string, ADR-0045).
+- Envelope unchanged (`schema_version` stays `1`); no new `BabelQueue.Core` requirement; the vendored conformance pin is unchanged (there is no new case for this transport).
+
+
 ## [1.4.0] - 2026-11-11
 
 ### Added
