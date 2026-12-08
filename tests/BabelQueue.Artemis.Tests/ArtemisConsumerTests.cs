@@ -474,6 +474,112 @@ public sealed class ArtemisConsumerTests
         receiver.Verify(r => r.AcceptAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    // ADR-0045 decision 1: a lone surrogate escape ANYWHERE in the body is poison. The first four positions are ones
+    // EnvelopeCodec.Decode reads (it throws); the rest it does not (unknown/forbidden member, urn next to a job): the core BodyVerdict catches them.
+    public static readonly string[] LoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"\\ud800\":1},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\\udc00\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t\\ud800x\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"\\ud800\":1}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"x\":\"\\ud800\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"timestamp\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"urn\":\"\\ud800\"}",
+    };
+
+    public static IEnumerable<object[]> LoneSurrogateCases() => LoneSurrogateBodies.Select(b => new object[] { b });
+
+    // ADR-0045: a lone UTF-16 surrogate escape in any string or member name is poison. System.Text.Json cannot materialise it,
+    // so Decode used to throw out of PollAsync and leave the delivery unsettled (the QA S1/S2 blocker).
+    [Theory]
+    [MemberData(nameof(LoneSurrogateCases))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsWrappedUnchanged(string body)
+    {
+        var receiver = ReceiverWith(Incoming(body, Urn, 0));
+        var (dlq, sent) = DlqSender();
+        var calls = 0;
+        Exception? reported = null;
+        var options = new ArtemisConsumerOptions { DeadLetterSender = dlq.Object, OnError = (e, _, _) => reported = e };
+
+        var polled = await new ArtemisConsumer(receiver.Object, Handler(_ => calls++), options).PollAsync();
+
+        Assert.Equal(1, polled);
+        Assert.Equal(0, calls);
+        dlq.Verify(s => s.SendAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Once);
+        receiver.Verify(r => r.AcceptAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Once);
+        receiver.Verify(r => r.ReleaseAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Never);
+        receiver.Verify(r => r.ModifyAsync(It.IsAny<Message>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.NotNull(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        using var record = JsonDocument.Parse(AmqpProperties.Text(sent()!));
+        Assert.Equal(body, record.RootElement.GetProperty("raw").GetString());
+        Assert.False(record.RootElement.TryGetProperty("raw_encoding", out _));
+        Assert.Equal("poison", record.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+    }
+
+    // Behaviour change (MINOR): the core BodyVerdict (the contract's identity_verdict rules, conformance) also rejects a known member of the
+    // wrong JSON type. These bodies decode and pass Accepts, so they used to reach the handler; the contract calls them poison.
+    public static readonly string[] ContractPoisonBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":\"1\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":1.0}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"created_at\":\"2026-12-06T00:00:00Z\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"queue\":5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":5}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":{\"failed_at\":1.5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"n\":1e400},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":5,\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+    };
+
+    public static IEnumerable<object[]> ContractPoisonCases() => ContractPoisonBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(ContractPoisonCases))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        Assert.True(EnvelopeCodec.Accepts(EnvelopeCodec.Decode(body)), "premise: the codec accepts it, so only the body verdict can reject it");
+        var receiver = ReceiverWith(Incoming(body, Urn, 0));
+        var (dlq, sent) = DlqSender();
+        var calls = 0;
+        Exception? reported = null;
+        var options = new ArtemisConsumerOptions { DeadLetterSender = dlq.Object, OnError = (e, _, _) => reported = e };
+
+        await new ArtemisConsumer(receiver.Object, Handler(_ => calls++), options).PollAsync();
+
+        Assert.Equal(0, calls);
+        Assert.NotNull(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        var text = AmqpProperties.Text(sent()!);
+        using var record = JsonDocument.Parse(text);
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            Assert.Equal(body, record.RootElement.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            Assert.StartsWith(body[..^1] + ",\"dead_letter\":", text, StringComparison.Ordinal);
+        }
+
+        Assert.Equal("poison", record.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+        receiver.Verify(r => r.AcceptAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ValidSurrogatePairBodyIsNotPoison()
+    {
+        const string body = "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud83d\\ude00\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}";
+        var receiver = ReceiverWith(Incoming(body, Urn, 0));
+        var calls = 0;
+
+        await new ArtemisConsumer(receiver.Object, Handler(_ => calls++), new ArtemisConsumerOptions()).PollAsync();
+
+        Assert.Equal(1, calls);
+        receiver.Verify(r => r.AcceptAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task PoisonWithDeadLetteringOffIsAcceptedAndDropped()
     {

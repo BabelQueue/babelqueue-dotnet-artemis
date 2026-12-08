@@ -315,6 +315,22 @@ public sealed class TerminalDropTests
     }
 
     [Fact]
+    public async Task LoneSurrogateBodyWithNoSenderIsAcceptedAndLogsADeadLetterDisabledDrop()
+    {
+        const string body = "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"x\":\"\\ud800\",\"trace_id\":\"trace-lone\",\"meta\":{\"id\":\"lone-meta-1\",\"schema_version\":1}}";
+        var receiver = ReceiverWith(Incoming(body, Urn, 0));
+        using var capture = new TraceCapture("lone-meta-1");
+        var calls = 0;
+        var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { calls++; return Task.CompletedTask; } };
+
+        await new ArtemisConsumer(receiver.Object, handlers, new ArtemisConsumerOptions { Queue = "orders" }).PollAsync();
+
+        Assert.Equal(0, calls);
+        receiver.Verify(r => r.AcceptAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()), Times.Once);
+        AssertDropRecord(Assert.Single(capture.Messages), "dead_letter_disabled", "lone-meta-1", "trace-lone", "0");
+    }
+
+    [Fact]
     public async Task NonJsonPoisonBodyWithNoSenderLogsEmptyIds()
     {
         var receiver = ReceiverWith(Incoming("not-json-drop-marker-5b1c", null, 0));

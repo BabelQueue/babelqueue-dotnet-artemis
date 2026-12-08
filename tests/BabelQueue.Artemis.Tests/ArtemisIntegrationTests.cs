@@ -22,6 +22,19 @@ internal sealed class ArtemisIntegrationFactAttribute : FactAttribute
     }
 }
 
+/// <summary>The <see cref="TheoryAttribute"/> twin of <see cref="ArtemisIntegrationFactAttribute"/>.</summary>
+[AttributeUsage(AttributeTargets.Method)]
+internal sealed class ArtemisIntegrationTheoryAttribute : TheoryAttribute
+{
+    public ArtemisIntegrationTheoryAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("BQ_INTEGRATION") != "1")
+        {
+            Skip = "Live-broker test: set BQ_INTEGRATION=1 (and BQ_ARTEMIS_URL) to run.";
+        }
+    }
+}
+
 /// <summary>
 /// Live-broker integration tests for the Artemis transport (§7, AMQP 1.0) — opt-in. Enable with
 /// <c>BQ_INTEGRATION=1</c> and (optionally) <c>BQ_ARTEMIS_URL</c> (default
@@ -260,6 +273,119 @@ public sealed class ArtemisIntegrationTests
             dlqReceiver.Accept(dead);
             Assert.Equal(Body, AmqpProperties.Text(dead));
             Assert.Equal(0, handled);
+        }
+        finally
+        {
+            await connection.CloseAsync();
+        }
+    }
+
+    // ADR-0045 (QA S1/S2): System.Text.Json cannot materialise a lone surrogate escape; Decode used to throw out of PollAsync and
+    // leave the delivery unsettled (DELIVERING) with nothing logged. The body is poison: wrapped unchanged into the DLQ.
+    private const string LoneSurrogateBody =
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"trace-it-lone\",\"meta\":{\"id\":\"it-lone-1\",\"schema_version\":1}}";
+
+    // The same escape in an unknown member, a position EnvelopeCodec.Decode does not read (ADR-0045 decision 1: anywhere).
+    private const string LoneSurrogateInUnknownMemberBody =
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"x\":\"\\ud800\",\"trace_id\":\"trace-it-lone\",\"meta\":{\"id\":\"it-lone-1\",\"schema_version\":1}}";
+
+    [ArtemisIntegrationTheory]
+    [InlineData(LoneSurrogateBody)]
+    [InlineData(LoneSurrogateInUnknownMemberBody)]
+    public async Task LoneSurrogateBodyIsWrappedIntoTheDlqAndNeverReachesTheHandler(string body)
+    {
+        var queue = "bq-it-lone-" + Guid.NewGuid().ToString("N")[..8];
+        var dlqName = queue + ".dlq";
+        var handled = 0;
+        var reported = 0;
+
+        var connection = await Connection.Factory.CreateAsync(new Address(Url));
+        try
+        {
+            var session = new Session(connection);
+            var work = new ReceiverLink(session, "bq-it-work", queue);
+            var dlqReceiver = new ReceiverLink(session, "bq-it-dlq", dlqName);
+            var workSender = new SenderLink(session, "bq-it-work-tx", queue);
+            var dlqSender = new SenderLink(session, "bq-it-dlq-tx", dlqName);
+
+            var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { handled++; return Task.CompletedTask; } };
+            var consumer = new ArtemisConsumer(new AmqpReceiverLink(work), handlers, new ArtemisConsumerOptions
+            {
+                DeadLetterSender = new AmqpSenderLink(dlqSender, dlqName),
+                ReceiveTimeout = TimeSpan.FromSeconds(1),
+                OnError = (_, _, _) => reported++,
+            });
+
+            await workSender.SendAsync(new Message(body));
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (reported == 0 && DateTime.UtcNow < stop)
+            {
+                await consumer.PollAsync();
+            }
+
+            Assert.True(reported >= 1, "the poison body must be reported");
+            var dead = await dlqReceiver.ReceiveAsync(Deadline);
+            Assert.NotNull(dead);
+            dlqReceiver.Accept(dead);
+            using var record = System.Text.Json.JsonDocument.Parse(AmqpProperties.Text(dead));
+            Assert.Equal(body, record.RootElement.GetProperty("raw").GetString());
+            Assert.False(record.RootElement.TryGetProperty("raw_encoding", out _));
+            Assert.Equal("poison", record.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+            Assert.Equal(0, handled);
+
+            // Settled (accepted), so it is not redelivered.
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.Equal(0, await consumer.PollAsync());
+            }
+        }
+        finally
+        {
+            await connection.CloseAsync();
+        }
+    }
+
+    [ArtemisIntegrationFact]
+    public async Task LoneSurrogateBodyWithNoDlqSenderIsAcceptedAndLoggedOnce()
+    {
+        var queue = "bq-it-lonedrop-" + Guid.NewGuid().ToString("N")[..8];
+        var handled = 0;
+        using var capture = new DropCapture("it-lone-1");
+
+        var connection = await Connection.Factory.CreateAsync(new Address(Url));
+        try
+        {
+            var session = new Session(connection);
+            var work = new ReceiverLink(session, "bq-it-work", queue);
+            var workSender = new SenderLink(session, "bq-it-work-tx", queue);
+
+            var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { handled++; return Task.CompletedTask; } };
+            var consumer = new ArtemisConsumer(new AmqpReceiverLink(work), handlers, new ArtemisConsumerOptions
+            {
+                Queue = queue,
+                ReceiveTimeout = TimeSpan.FromSeconds(1),
+            });
+
+            await workSender.SendAsync(new Message(LoneSurrogateBody));
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (capture.Messages.Count == 0 && DateTime.UtcNow < stop)
+            {
+                await consumer.PollAsync();
+            }
+
+            var record = Assert.Single(capture.Messages);
+            Assert.Contains("reason=dead_letter_disabled", record, StringComparison.Ordinal);
+            Assert.Contains("meta_id=it-lone-1", record, StringComparison.Ordinal);
+            Assert.Contains("trace_id=trace-it-lone", record, StringComparison.Ordinal);
+            Assert.Equal(0, handled);
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.Equal(0, await consumer.PollAsync());
+            }
+
+            Assert.Single(capture.Messages);
         }
         finally
         {

@@ -114,14 +114,17 @@ public sealed class ArtemisConsumer
         // Invalid UTF-8 is poison (a lenient decode would hand a corrupted payload to a handler).
         var bodyBytes = AmqpProperties.BodyBytes(message);
         var text = StrictUtf8(bodyBytes);
-        var envelope = Reconcile(
-            text is null ? new Envelope(null, null, null, null, 0, null) : EnvelopeCodec.Decode(text), message);
+        var (decoded, bodyRejection) = text is null
+            ? (new Envelope(null, null, null, null, 0, null), (string?)null)
+            : DecodeBody(text);
+        var envelope = Reconcile(decoded, message);
 
-        if (text is null || !EnvelopeCodec.Accepts(envelope))
+        if (text is null || bodyRejection is not null || !EnvelopeCodec.Accepts(envelope))
         {
             // ADR-0037 decision 2: the poison route -- the ADR-0035 record to the DLQ, never a retry.
-            var cause = new BabelQueueException(text is null
-                ? "Rejected an Artemis message: the body is not valid UTF-8."
+            var cause = new BabelQueueException(
+                text is null ? "Rejected an Artemis message: the body is not valid UTF-8."
+                : bodyRejection is not null ? "Rejected an Artemis message: " + bodyRejection
                 : "Rejected a non-conformant BabelQueue envelope from Artemis.");
             await SettleToDeadLetterAsync(
                 message,
@@ -159,6 +162,34 @@ public sealed class ArtemisConsumer
             _options.OnError?.Invoke(error, envelope, message);
             await RetryOrDeadLetterAsync(message, envelope, error, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="text"/> and applies the ADR-0045 decision 1 verdict: a lone UTF-16 surrogate escape ANYWHERE in the body is
+    /// poison. <see cref="EnvelopeCodec.Decode(string)"/> throws on one in a string it reads and silently carries one in a member it does
+    /// not read (an unknown or forbidden member, a <c>urn</c> next to a <c>job</c>), so the core's <see cref="BodyVerdict"/>, which reads
+    /// every string and member name, is consulted for a body Decode accepted. <c>Rejection</c> is null when the body is not rejected here
+    /// (a non-conformant envelope is still rejected by <see cref="EnvelopeCodec.Accepts(Envelope)"/>).
+    /// </summary>
+    private static (Envelope Envelope, string? Rejection) DecodeBody(string text)
+    {
+        Envelope envelope;
+        try
+        {
+            envelope = EnvelopeCodec.Decode(text);
+        }
+        catch (InvalidOperationException)
+        {
+            return (new Envelope(null, null, null, null, 0, null), "the body holds a lone UTF-16 surrogate escape.");
+        }
+
+        if (EnvelopeCodec.Accepts(envelope) && BodyVerdict.Classify(text) is { IsPoison: true } verdict)
+        {
+            var cause = verdict.Cause ?? "the body is poison";
+            return (envelope, cause.EndsWith('.') ? cause : cause + ".");
+        }
+
+        return (envelope, null);
     }
 
     /// <summary>
