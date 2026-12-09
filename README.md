@@ -155,7 +155,7 @@ dotnet test
 ```
 
 The AMQP send/receive seams are mocked with Moq and `Amqp.Message` is constructed directly — no
-Artemis, no network. The vendored conformance suite (v1.8.0: `poison_dlq`, `version_gate_artemis`) is run too. xUnit, ≥90% line coverage (Coverlet).
+Artemis, no network. The vendored conformance suite (v1.13.0: `poison_dlq`, `version_gate_artemis`) is run too. xUnit, ≥90% line coverage (Coverlet).
 
 ## License
 
