@@ -243,10 +243,7 @@ public sealed class ArtemisConformanceTests
             var deadLetterOn = testCase.GetProperty("dead_letter").GetString() == "on";
             var writeFails = testCase.TryGetProperty("dlq_write", out var w) && w.GetString() == "fails";
             var expect = testCase.GetProperty("expect");
-            // `off` means no DLQ sender in this consumer, so outcome_no_writer (where present) is the expectation there.
-            var outcome = !deadLetterOn && expect.TryGetProperty("outcome_no_writer", out var nw)
-                ? nw.GetString()!
-                : expect.GetProperty("outcome").GetString()!;
+            var outcome = expect.GetProperty("outcome").GetString()!;
 
             foreach (var (bodyName, bodyText) in bodies)
             {

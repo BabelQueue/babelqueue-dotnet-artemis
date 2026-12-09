@@ -9,6 +9,10 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Changed
+
+- Vendored conformance suite updated to v1.13.0 (tests only; no source or wire change, `schema_version` stays 1). The conformance runner no longer reads the removed `expect.outcome_no_writer` (no 1.13.0 row carries it). CI pins `BQ_CONFORMANCE_VERSION` to 1.13.0; the `fetch.sh` sha256 (`BQ_FETCH_SH_SHA256`) is unchanged, the 1.13.0 script is byte-identical.
+
 ## [1.6.0] - 2026-12-08
 
 ### Fixed
